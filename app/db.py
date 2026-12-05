@@ -1,5 +1,6 @@
 """SQLite 连接管理与表结构。"""
 import sqlite3
+from contextlib import contextmanager
 
 from flask import current_app, g
 
@@ -59,6 +60,23 @@ def get_db():
     if "db" not in g:
         g.db = connect(current_app.config["DB_PATH"])
     return g.db
+
+
+@contextmanager
+def read_snapshot(conn):
+    """在单个 WAL 读事务内完成一次看板/下载筛查。
+
+    看板渲染与每次下载准备都通过它读取“当前已提交的两份清单 + 生效对照”，
+    多条 SELECT 落在同一个快照上，不会读到换表/换清单事务的半截状态。
+    筛查结果在退出前已物化为普通 Python 数据，流式生成器不再持有连接。
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def close_db(error=None):

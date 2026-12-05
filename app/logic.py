@@ -1,4 +1,5 @@
-"""核心业务逻辑：CSV 解析、换表、隔离分类、合格摘录查询。"""
+"""核心业务逻辑：CSV 解析、换表、号段化隔离分类、合格摘录查询。"""
+import bisect
 import csv
 import io
 from datetime import datetime
@@ -234,108 +235,252 @@ def get_active_version_id(conn):
     return row["id"] if row else None
 
 
-def _page_range(start, end):
-    return range(start, end + 1)
+# ---------------------------------------------------------------------------
+# 号段化筛查
+#
+# 旧实现对每条清单逐页 range 枚举：一个长达数万页的缺页缺口会产生同数量的
+# 缺失整数列表与页面文本，工作量/内存随缺口页数线性增长。这里改为：
+#   1. SQL 只读取两份清单页段所引用的对照行（临时表 JOIN 过滤）；
+#   2. 缺页用“连续闭区间”表示，区间补集只扫描已有的对照点；
+#   3. 相同影印页重复上报的相同对照去重，按一页计算。
+# 因此筛查与下载准备的开销只随“被引用页段内的对照点数/号段数”增长，
+# 不随同一个缺口内部的页数增长。
+# ---------------------------------------------------------------------------
+
+EN_DASH = "–"
+
+
+def format_range(start, end):
+    """闭区间展示文本：单页显示 ``7``，连续段显示 ``100–109``。"""
+    if start == end:
+        return str(start)
+    return "%d%s%d" % (start, EN_DASH, end)
+
+
+def format_ranges(ranges):
+    """[(a, b), ...] -> ['a', 'a–b', ...]。"""
+    return [format_range(a, b) for a, b in ranges]
+
+
+def complement_ranges(start, end, sorted_points):
+    """求 ``[start, end]`` 内没有对照点的连续闭区间。
+
+    ``sorted_points`` 是已去重、已排序且落在该段内的影印页。
+    扫描成本 O(k)（k 为段内对照点数），与缺口长度无关：
+    例如 ``complement_ranges(1, 2_000_000, [1, 2_000_000])``
+    只返回 ``[(2, 1999999)]``，不会枚举近两百万个缺页。
+    """
+    missing = []
+    cursor = start
+    for page in sorted_points:
+        if page < start:
+            continue
+        if page > end:
+            break
+        if page > cursor:
+            missing.append((cursor, page - 1))
+        cursor = page + 1
+    if cursor <= end:
+        missing.append((cursor, end))
+    return missing
+
+
+def compress_numbers(numbers):
+    """把整数序列压缩为连续闭区间 ``[(a, b), ...]``（自动排序去重）。"""
+    ordered = sorted(set(numbers))
+    ranges = []
+    for num in ordered:
+        if ranges and num == ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], num)
+        else:
+            ranges.append((num, num))
+    return ranges
+
+
+def format_number_ranges(numbers):
+    """整数序列 -> 连续号段文本列表（用于看板底本页列的压缩展示）。"""
+    return format_ranges(compress_numbers(numbers))
+
+
+def load_referenced_mappings(conn, version_id, entries):
+    """只读取两份清单所有页段引用到的对照表行。
+
+    把清单的每个起止页段登记进连接私有的临时表 ``_ref_segments``，
+    再与 ``mapping_entries`` 按 ``(报期, 影印版)`` 相等且
+    ``影印页 BETWEEN 起 AND 止`` 做 JOIN。不在任何清单页段内的对照行
+    （例如整表中与本次清单无关的旧报期/旧版次数据）不会被读入 Python。
+    """
+    segments = []
+    seen = set()
+    for e in entries:
+        seg = (e["issue"], e["edition"], e["page_start"], e["page_end"])
+        if seg not in seen:
+            seen.add(seg)
+            segments.append(seg)
+    if not segments or not version_id:
+        return []
+
+    conn.execute("DROP TABLE IF EXISTS temp._ref_segments")
+    conn.execute(
+        "CREATE TEMP TABLE _ref_segments ("
+        "issue TEXT NOT NULL, edition TEXT NOT NULL, "
+        "page_start INTEGER NOT NULL, page_end INTEGER NOT NULL)"
+    )
+    conn.executemany(
+        "INSERT INTO _ref_segments "
+        "(issue, edition, page_start, page_end) VALUES (?, ?, ?, ?)",
+        segments,
+    )
+    try:
+        rows = conn.execute(
+            """
+            SELECT m.issue AS issue,
+                   m.edition AS edition,
+                   m.facs_page AS facs_page,
+                   m.base_page AS base_page
+            FROM mapping_entries m
+            JOIN _ref_segments s
+              ON m.issue = s.issue
+             AND m.edition = s.edition
+             AND m.facs_page BETWEEN s.page_start AND s.page_end
+            WHERE m.version_id = ?
+            """,
+            (version_id,),
+        ).fetchall()
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp._ref_segments")
+    return rows
 
 
 def classify(conn, version_id):
-    """按指定对照版本计算所有训练摘录的处置结果。
+    """按指定对照版本计算所有训练摘录的处置结果（号段化筛查）。
 
     返回 dict:
       issues:   {issue: {'status': 'active'|'paused', 'reason': str}}
-      training: list[dict(entry 行 + status + eval_refs + missing_pages)]
-      eval:     list[dict(entry 行 + missing_pages)]
+      training: list[dict(条目字段 + status + eval_refs +
+                          missing_ranges + missing_pages(号段文本) +
+                          base_pages + base_ranges)]
+      eval:     list[dict(条目字段 + missing_ranges + missing_pages)]
+
     状态：quarantined（隔离）/ pending（待核）/ qualified（合格）/
-          paused（该期暂停供数）
+          paused（该期暂停供数）。
     """
-    entries = conn.execute(
-        "SELECT * FROM entries ORDER BY kind DESC, issue, ref"
-    ).fetchall()
-    mapping_rows = conn.execute(
-        "SELECT issue, edition, facs_page, base_page FROM mapping_entries "
-        "WHERE version_id = ?",
-        (version_id,),
-    ).fetchall() if version_id else []
-
-    # (issue, edition, facs_page) -> base_page
-    facs_lookup = {
-        (r["issue"], r["edition"], r["facs_page"]): r["base_page"] for r in mapping_rows
-    }
-
-    def base_pages_for(entry):
-        """返回 (底本页集合, 缺对照的影印页列表)。"""
-        bases, missing = set(), []
-        for p in _page_range(entry["page_start"], entry["page_end"]):
-            base = facs_lookup.get((entry["issue"], entry["edition"], p))
-            if base is None:
-                missing.append(p)
-            else:
-                bases.add(base)
-        return bases, missing
-
+    entries = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM entries ORDER BY kind DESC, issue, ref"
+        ).fetchall()
+    ]
     eval_rows = [e for e in entries if e["kind"] == "eval"]
     training_rows = [e for e in entries if e["kind"] == "training"]
 
-    # 每期评测引文的底本页并集与缺页情况
-    issue_eval_bases, issue_eval_missing = {}, {}
-    issue_eval_detail = {}
-    for e in eval_rows:
-        bases, missing = base_pages_for(e)
-        issue_eval_bases.setdefault(e["issue"], set()).update(bases)
-        issue_eval_missing.setdefault(e["issue"], set()).update(missing)
-        issue_eval_detail.setdefault(e["issue"], []).append(dict(e, missing_pages=missing))
+    # 1) 仅读取两份清单页段引用的对照；完全相同的重复对照去重，按一页算。
+    scoped = load_referenced_mappings(conn, version_id, entries)
+    distinct_pairs = {
+        (r["issue"], r["edition"], r["facs_page"], r["base_page"])
+        for r in scoped
+    }
+    facs_bases = {}
+    mapped_pages = {}
+    for issue, edition, facs_page, base_page in sorted(distinct_pairs):
+        facs_bases.setdefault((issue, edition, facs_page), set()).add(base_page)
+        mapped_pages.setdefault((issue, edition), set()).add(facs_page)
+    # 生效版本已由 swap_mapping 保证同页不冲突；若出现意外冲突，
+    # 该影印页不进查找表，按缺对照保守处理（推动人工核查）。
+    facs_lookup = {
+        key: next(iter(bases))
+        for key, bases in facs_bases.items()
+        if len(bases) == 1
+    }
+    mapped_sorted = {key: sorted(pages) for key, pages in mapped_pages.items()}
 
+    def analyze(entry):
+        """单条清单：返回 (底本页集合, 缺页号段[(a,b)], 缺页号段文本)。"""
+        key = (entry["issue"], entry["edition"])
+        points = mapped_sorted.get(key, [])
+        lo = bisect.bisect_left(points, entry["page_start"])
+        hi = bisect.bisect_right(points, entry["page_end"])
+        in_segment = points[lo:hi]
+        missing_ranges = complement_ranges(
+            entry["page_start"], entry["page_end"], in_segment
+        )
+        bases = set()
+        for page in in_segment:
+            base = facs_lookup.get((key[0], key[1], page))
+            if base is not None:
+                bases.add(base)
+        return bases, missing_ranges, format_ranges(missing_ranges)
+
+    # 2) 评测引文：每期底本页并集 + 每条引文的缺页号段。
+    eval_info = {}
+    issue_eval_bases = {}
+    issue_eval_missing = {}
+    for e in eval_rows:
+        bases, missing_ranges, labels = analyze(e)
+        eval_info[e["ref"]] = (bases, missing_ranges, labels)
+        issue_eval_bases.setdefault(e["issue"], set()).update(bases)
+        if missing_ranges:
+            issue_eval_missing.setdefault(e["issue"], []).append((e["ref"], labels))
+
+    # 3) 期状态：任一评测引文缺对照 -> 整期暂停供数（规则不变）。
     issues = {}
-    all_issues = sorted({e["issue"] for e in entries})
-    for issue in all_issues:
-        missing = sorted(issue_eval_missing.get(issue, set()))
-        if missing:
-            issues[issue] = dict(
-                status="paused",
-                reason="评测引文 %s 缺对照影印页：%s"
-                % (
-                    "、".join(d["ref"] for d in issue_eval_detail.get(issue, [])
-                              if d["missing_pages"]),
-                    "、".join(str(p) for p in missing),
-                ),
+    for issue in sorted({e["issue"] for e in entries}):
+        bad = issue_eval_missing.get(issue)
+        if bad:
+            reason = "；".join(
+                "评测引文 %s 缺对照影印页号段：%s" % (ref, "、".join(labels))
+                for ref, labels in bad
             )
+            issues[issue] = dict(status="paused", reason=reason)
         else:
             issues[issue] = dict(status="active", reason="")
 
     eval_out = []
     for e in eval_rows:
-        _, missing = base_pages_for(e)
-        eval_out.append(dict(e, missing_pages=missing))
+        _, missing_ranges, labels = eval_info[e["ref"]]
+        eval_out.append(
+            dict(
+                e,
+                missing_ranges=missing_ranges,
+                missing_pages=labels,
+            )
+        )
 
+    # 4) 训练摘录处置：暂停优先，其次待核，再按底本页重合隔离；
+    #    隔离时逐条评测引文比对，列全所有共用底本页的题号。
     training_out = []
     for t in training_rows:
+        bases, missing_ranges, labels = analyze(t)
         issue_status = issues.get(t["issue"], dict(status="active"))["status"]
-        bases, missing = base_pages_for(t)
-        shared = []
-        if not missing:
-            eval_set = issue_eval_bases.get(t["issue"], set())
-            if bases & eval_set:
-                shared = sorted(
-                    e["ref"]
-                    for e in eval_rows
-                    if e["issue"] == t["issue"]
-                    and base_pages_for(e)[0] & bases
-                )
+
+        shared_refs = []
+        if not missing_ranges:
+            for e in eval_rows:
+                if e["issue"] != t["issue"]:
+                    continue
+                if eval_info[e["ref"]][0] & bases:
+                    shared_refs.append(e["ref"])
+            shared_refs.sort()
+
         if issue_status == "paused":
             status = "paused"
-        elif missing:
+        elif missing_ranges:
             status = "pending"
-        elif shared:
+        elif shared_refs:
             status = "quarantined"
         else:
             status = "qualified"
+
+        base_pages = sorted(bases)
         training_out.append(
             dict(
                 t,
                 status=status,
-                eval_refs=shared,
-                missing_pages=missing,
-                base_pages=sorted(bases),
+                eval_refs=shared_refs,
+                missing_ranges=missing_ranges,
+                missing_pages=labels,
+                base_pages=base_pages,
+                base_ranges=format_number_ranges(base_pages),
             )
         )
 
@@ -345,7 +490,8 @@ def classify(conn, version_id):
 def qualified_refs(conn, version_id):
     """供下载：仅合格摘录（暂停期不供数，缺对照待核、共用底本页隔离均排除）。
 
-    返回 list[sqlite3.Row]，在调用处立即物化为列表，保证整次下载固定在同一版。
+    返回 list[dict]，在调用处立即物化为列表，保证整次下载固定在同一版对照。
+    筛查为号段化实现，长缺口不会逐页展开或逐页占用内存。
     """
     result = classify(conn, version_id)
     return [t for t in result["training"] if t["status"] == "qualified"]

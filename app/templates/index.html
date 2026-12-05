@@ -24,7 +24,7 @@
     button.primary, .btn.primary { background: #0969da; border-color: #0969da; color: #fff; }
     button.danger { color: var(--red); border-color: var(--red); }
     table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px; }
-    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
     th { background: var(--bg); }
     .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
     .tag-qualified { background: #dafbe1; color: var(--green); }
@@ -38,12 +38,19 @@
     .muted { color: #57606a; font-size: 12px; }
     .issue-paused { color: var(--red); font-weight: 600; }
     code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+    .range-cell { font-variant-numeric: tabular-nums; white-space: normal; word-break: break-all; }
+    .sample-form { display: inline-block; margin: 2px 4px 2px 0; }
+    .sample-form button { max-width: 320px; white-space: normal; line-height: 1.4; text-align: left; }
+    .walkthrough { max-width: 980px; }
+    .walkthrough .step-bar { margin: 10px 0 6px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   </style>
 </head>
 <body>
   <h1>报纸摘录隔离评测</h1>
   <div class="sub">
-    上传训练摘录 / 评测引文清单与影印页—底本页对照表；同一报期内与评测引文共用任一底本页的训练摘录整条隔离。
+    上传训练摘录 / 评测引文清单与影印页—底本页对照表；筛查只读取两份清单页段引用到的对照，
+    缺页按连续号段列出（如 <code>100–109</code>），长缺口不逐页展开；
+    同一报期内与评测引文共用任一底本页的训练摘录整条隔离并列出全部涉及题号。
   </div>
 
   {% with messages = get_flashed_messages(with_categories=true) %}
@@ -72,7 +79,7 @@
     </div>
     <div class="card">
       <h3>页码对照表 CSV（可整表更换）</h3>
-      <p>列：报期、影印版、影印页、底本页。同一影印页对应不同底本页时整表退回。</p>
+      <p>列：报期、影印版、影印页、底本页。同一影印页对应不同底本页时整表退回；相同对照重复上报按一页去重。</p>
       <form method="post" action="{{ url_for('main.upload_mapping') }}" enctype="multipart/form-data">
         <input type="text" name="note" placeholder="版本说明（可选）">
         <input type="file" name="file" accept=".csv" required>
@@ -81,9 +88,9 @@
     </div>
     <div class="card">
       <h3>样例与重置</h3>
-      <p>一键载入样例清单与对照 v1，随后可试换表、试下载。</p>
+      <p>一键载入基础样例（6 条训练、5 条评测、对照 v1），随后可试换表、试下载；另有长缺口专项场景（见第 3 节）。</p>
       <form class="inline" method="post" action="{{ url_for('main.load_samples') }}">
-        <button class="primary" type="submit">载入样例数据</button>
+        <button class="primary" type="submit">载入基础样例数据</button>
       </form>
       <form class="inline" method="post" action="{{ url_for('main.reset_all') }}"
             onsubmit="return confirm('确认清空全部数据？');">
@@ -107,26 +114,68 @@
       <td><span class="tag tag-{{ v.status }}">{{ '生效' if v.status == 'active' else '已退回' }}</span></td>
       <td>{{ v.created_at }}</td>
       <td>{{ v.note or '—' }}</td>
-      <td>{{ v.reject_reason or '—' }}</td>
+      <td class="range-cell">{{ v.reject_reason or '—' }}</td>
     </tr>
     {% else %}
     <tr><td colspan="5" class="muted">还没有任何对照版本。</td></tr>
     {% endfor %}
   </table>
-  <p>样例换表（可反复点击，验证成功更换与整表退回）：</p>
+  <p>样例换表（可反复点击，验证成功更换与整表退回；后两个为长缺口场景）：</p>
   <p>
     {% for fname, label in sample_mappings.items() %}
-      <form class="inline" method="post" action="{{ url_for('main.use_sample_mapping', filename=fname) }}">
+      <form class="inline sample-form" method="post" action="{{ url_for('main.use_sample_mapping', filename=fname) }}">
         <button type="submit" title="{{ label }}">{{ label }}</button>
       </form>
     {% endfor %}
   </p>
-  <p class="muted">说明：退回的版本保留记录与明细供追溯，但不影响当前生效版本，供数始终按旧表继续。</p>
+  <p class="muted">说明：退回的版本保留记录与明细供追溯，但不影响当前生效版本，看板与下载始终按旧表继续出数。</p>
 
-  <h2>3. 报期状态</h2>
+  <h2>3. 长缺口试玩：号段压缩、重复去重与补齐后下载</h2>
+  <div class="card walkthrough">
+    <p>
+      场景数据：报期 <code>1948-03</code> / 影印版 <code>长编</code> 的清单跨度达
+      <strong>1–20000 页</strong>；补录前对照 <code>{{ longgap.mapping }}</code> 只录了第 1、20000
+      两个端点，且第 1 页的相同对照重复上报一次（去重后按一页计）。另有 <code>1948-04</code>
+      一期演示多个短号段与立即合格的摘录。
+    </p>
+    <div class="step-bar">
+      <form class="inline" method="post" action="{{ url_for('main.load_longgap_samples') }}">
+        <button class="primary" type="submit">① 载入长缺口样例（清单＋补录前稀疏对照）</button>
+      </form>
+      <form class="inline" method="post"
+            action="{{ url_for('main.use_sample_mapping', filename=longgap.filled) }}">
+        <button type="submit">② 套用补齐后对照（全段 2 万余行）</button>
+      </form>
+      {% if active_version %}
+        <a class="btn primary" href="{{ url_for('main.download_qualified') }}">③ 下载合格 CSV（固定 #{{ active_version.id }}）</a>
+        <a class="btn" href="{{ url_for('main.download_qualified', slow=1) }}">慢速下载</a>
+      {% else %}
+        <span class="muted">载入样例或上传对照表后，此处出现下载按钮。</span>
+      {% endif %}
+    </div>
+    <p>
+      <strong>① 之后看板的预期：</strong>缺页不再逐页铺开，而是按引文/摘录列连续号段——
+      LT01 缺 <code>2–19999</code>（近 2 万页只显示一个号段）；LE01 缺 <code>2–10000</code>、
+      LE02 缺 <code>10001–19999</code>，故 <code>1948-03</code> 因评测引文缺对照<strong>整期暂停</strong>；
+      <code>1948-04</code> 的 LT03 显示两个号段 <code>11</code> 与 <code>13–14</code>，LT04 对照完整且不共用底本页，立即合格。
+    </p>
+    <p>
+      <strong>② 补齐后按新表重判的预期：</strong>LT01 的底本页与 LE01、LE02 全部重合，
+      整条<strong>隔离并列出全部涉及题号 <code>LE01、LE02</code></strong>；
+      LT02（<code>20001–20010</code>）、LT03（<code>10–14</code> 补齐）、LT04 转为合格；
+      点 ③ 下载的 CSV 仅含 LT02、LT03、LT04 三条，表头与“对应底本页”等格式与原规则完全一致。
+      随后若再点 <code>样例对照 v3（含冲突）</code>，该表会被整表退回，下载仍按补齐后的生效版本出数。
+    </p>
+    <p class="muted">
+      性能含义：筛查只把两份清单页段内的对照行读入内存，缺页用区间补集计算，
+      耗时与内存只随对照点数/号段数增长，与同一个缺口内有多少页无关；20 万页甚至更大的缺口同样瞬间完成。
+    </p>
+  </div>
+
+  <h2>4. 报期状态</h2>
   {% if data %}
   <table>
-    <tr><th>报期</th><th>状态</th><th>原因</th></tr>
+    <tr><th>报期</th><th>状态</th><th>原因（按评测引文列出缺页号段）</th></tr>
     {% for issue, info in data.issues.items() %}
     <tr>
       <td>{{ issue }}</td>
@@ -137,66 +186,65 @@
           <span class="tag tag-active">正常</span>
         {% endif %}
       </td>
-      <td class="{{ 'issue-paused' if info.status == 'paused' else '' }}">{{ info.reason or '—' }}</td>
+      <td class="range-cell {{ 'issue-paused' if info.status == 'paused' else '' }}">{{ info.reason or '—' }}</td>
     </tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>4. 训练摘录处置</h2>
+  <h2>5. 训练摘录处置</h2>
   {% if data %}
   <table>
-    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>底本页</th><th>处置</th><th>涉及题号 / 缺页</th></tr>
+    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>对应底本页（号段压缩）</th><th>处置</th><th>涉及题号 / 缺页号段</th></tr>
     {% for t in data.training %}
     <tr>
       <td>{{ t.ref }}</td>
       <td>{{ t.issue }}</td>
       <td>{{ t.edition }}</td>
-      <td>{{ t.page_start }}–{{ t.page_end }}</td>
-      <td>{{ t.base_pages | join('、') if t.base_pages else '—' }}</td>
+      <td class="range-cell">{{ t.page_start }}–{{ t.page_end }}</td>
+      <td class="range-cell">{{ t.base_ranges | join('、') if t.base_ranges else '—' }}</td>
       <td><span class="tag tag-{{ t.status }}">{{ status_labels[t.status] }}</span></td>
-      <td>
+      <td class="range-cell">
         {% if t.status == 'quarantined' %}
-          共用底本页的评测题：<strong>{{ t.eval_refs | join('、') }}</strong>
+          共用底本页的评测题（全部）：<strong>{{ t.eval_refs | join('、') }}</strong>
         {% elif t.status == 'pending' %}
-          缺对照影印页：{{ t.missing_pages | join('、') }}
+          缺对照影印页号段：{{ t.missing_pages | join('、') }}
         {% elif t.status == 'paused' %}
-          该期暂停供数{% if t.missing_pages %}；摘录缺对照页：{{ t.missing_pages | join('、') }}{% endif %}
+          该期暂停供数{% if t.missing_pages %}；摘录缺对照号段：{{ t.missing_pages | join('、') }}{% endif %}
         {% else %}—{% endif %}
       </td>
     </tr>
-    {% else %}
-    <tr><td colspan="7" class="muted">暂无训练摘录。</td></tr>
     {% endfor %}
+    <tr><td colspan="7" class="muted">号段记号：单页显示页码（如 <code>7</code>），连续多页显示 <code>起–止</code>（如 <code>13–14</code>）；多个号段以「、」分隔。</td></tr>
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>5. 评测引文对照情况</h2>
+  <h2>6. 评测引文对照情况</h2>
   {% if data %}
   <table>
-    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>缺对照影印页</th></tr>
+    <tr><th>编号</th><th>报期</th><th>影印版</th><th>起止页</th><th>缺对照影印页号段</th></tr>
     {% for e in data.eval %}
     <tr>
       <td>{{ e.ref }}</td><td>{{ e.issue }}</td><td>{{ e.edition }}</td>
-      <td>{{ e.page_start }}–{{ e.page_end }}</td>
-      <td class="{{ 'issue-paused' if e.missing_pages else '' }}">
+      <td class="range-cell">{{ e.page_start }}–{{ e.page_end }}</td>
+      <td class="range-cell {{ 'issue-paused' if e.missing_pages else '' }}">
         {{ e.missing_pages | join('、') if e.missing_pages else '—' }}
       </td>
     </tr>
-    {% else %}
-    <tr><td colspan="5" class="muted">暂无评测引文。</td></tr>
     {% endfor %}
   </table>
   {% else %}<p class="muted">载入清单和对照表后显示。</p>{% endif %}
 
-  <h2>6. 合格摘录下载（流式 CSV）</h2>
+  <h2>7. 合格摘录下载（流式 CSV）</h2>
   {% if active_version %}
   <p>
     <a class="btn primary" href="{{ url_for('main.download_qualified') }}">下载合格摘录 CSV（固定对照 #{{ active_version.id }}）</a>
     <a class="btn" href="{{ url_for('main.download_qualified', slow=1) }}">慢速下载（每行停 1 秒，便于边下边换表）</a>
   </p>
   <p class="muted">
-    一次下载固定使用发起时的生效版本；下载进行中换表不影响本次结果，换表成功后新发起的下载才使用新版。
+    一次下载在发起时的已提交快照内固定两份清单与生效对照版本（响应头 <code>X-Mapping-Version</code>、文件名、末列均带版本号）；
+    下载进行中换表不影响本次结果，换表被退回时仍按旧表出数，换表成功后新发起的下载才使用新版。
+    CSV 列与单元格格式保持不变：编号、报期、影印版、起始页、终止页、对应底本页、对照版本号。
   </p>
   {% else %}
   <p class="muted">有生效对照表后才能下载。</p>
